@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -33,6 +34,10 @@ def load_config():
     return project_id, location, processor_id
 
 
+API_TIMEOUT = 600  # seconds
+MAX_RETRIES = 3
+
+
 def send_to_documentai(content, client, processor_name):
     """Send PDF bytes to Document AI and return the raw response as a dict."""
     raw_document = documentai_v1.RawDocument(
@@ -41,8 +46,18 @@ def send_to_documentai(content, client, processor_name):
     request = documentai_v1.ProcessRequest(
         name=processor_name, raw_document=raw_document
     )
-    result = client.process_document(request=request)
-    return MessageToDict(type(result.document).pb(result.document))
+    for attempt in range(MAX_RETRIES):
+        try:
+            result = client.process_document(request=request, timeout=API_TIMEOUT)
+            return MessageToDict(type(result.document).pb(result.document))
+        except Exception as e:
+            err_str = str(e)
+            if attempt < MAX_RETRIES - 1 and ("Deadline" in err_str or "504" in err_str or "503" in err_str):
+                wait = (attempt + 1) * 10
+                print(f"    Retrying in {wait}s (attempt {attempt + 2}/{MAX_RETRIES})...")
+                time.sleep(wait)
+            else:
+                raise
 
 
 def split_pdf(file_path, chunk_size):
@@ -61,25 +76,90 @@ def split_pdf(file_path, chunk_size):
     return chunks, total_pages
 
 
+MAX_REQUEST_SIZE = 40 * 1024 * 1024  # 40MB Document AI limit
+
+
+def _make_chunk(reader, start, end):
+    """Build PDF bytes for a page range from an existing PdfReader."""
+    writer = PdfWriter()
+    for i in range(start, end):
+        writer.add_page(reader.pages[i])
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _compress_chunk(reader, start, end):
+    """Build PDF bytes with image compression for oversized pages."""
+    writer = PdfWriter()
+    for i in range(start, end):
+        writer.add_page(reader.pages[i])
+    writer.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+    for page in writer.pages:
+        page.compress_content_streams()
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def process_file(file_path, client, processor_name):
-    """Process a PDF, returning list of (response_dict, page_offset) tuples."""
+    """Process a PDF, returning list of (response_dict, page_offset) tuples.
+
+    Adaptively reduces chunk size when individual chunks exceed the API size limit.
+    """
     reader = PdfReader(file_path)
     total_pages = len(reader.pages)
 
     if total_pages <= MAX_PAGES_PER_REQUEST:
         with open(file_path, "rb") as f:
             content = f.read()
-        doc = send_to_documentai(content, client, processor_name)
-        return [(doc, 0)]
+        if len(content) <= MAX_REQUEST_SIZE:
+            doc = send_to_documentai(content, client, processor_name)
+            return [(doc, 0)]
+        # Small page count but large file — fall through to chunked processing
 
-    print(f"  Large PDF ({total_pages} pages), processing in chunks of {MAX_PAGES_PER_REQUEST}...")
-    chunks, _ = split_pdf(file_path, MAX_PAGES_PER_REQUEST)
+    print(f"  Large PDF ({total_pages} pages), processing adaptively...")
+
+    # Build a work queue of (start_page, end_page) ranges
+    queue = []
+    for start in range(0, total_pages, MAX_PAGES_PER_REQUEST):
+        end = min(start + MAX_PAGES_PER_REQUEST, total_pages)
+        queue.append((start, end))
+
     results = []
-    for i, (start_page, pdf_bytes) in enumerate(chunks):
-        end_page = min(start_page + MAX_PAGES_PER_REQUEST, total_pages)
-        print(f"  Chunk {i + 1}/{len(chunks)}: pages {start_page + 1}-{end_page}...")
+    processed_pages = 0
+
+    while queue:
+        start, end = queue.pop(0)
+        page_count = end - start
+        pdf_bytes = _make_chunk(reader, start, end)
+        size_mb = len(pdf_bytes) / (1024 * 1024)
+
+        if len(pdf_bytes) > MAX_REQUEST_SIZE:
+            if page_count > 1:
+                # Too large — split this chunk in half and re-queue
+                mid = start + page_count // 2
+                print(f"  Pages {start + 1}-{end} too large ({size_mb:.1f}MB), splitting...")
+                queue.insert(0, (mid, end))
+                queue.insert(0, (start, mid))
+                continue
+            else:
+                # Single page too large — try compression
+                print(f"  Page {start + 1} too large ({size_mb:.1f}MB), compressing...")
+                pdf_bytes = _compress_chunk(reader, start, end)
+                size_mb = len(pdf_bytes) / (1024 * 1024)
+                if len(pdf_bytes) > MAX_REQUEST_SIZE:
+                    print(f"  Page {start + 1} still too large after compression ({size_mb:.1f}MB), skipping...")
+                    processed_pages += 1
+                    continue
+
+        processed_pages += page_count
+        print(f"  Pages {start + 1}-{end} ({size_mb:.1f}MB) [{processed_pages}/{total_pages}]...")
         doc = send_to_documentai(pdf_bytes, client, processor_name)
-        results.append((doc, start_page))
+        results.append((doc, start))
+
+    # Sort by page offset to maintain order
+    results.sort(key=lambda x: x[1])
     return results
 
 
@@ -136,16 +216,22 @@ TYPE_TO_HEADING = {
 }
 
 
+HEADING_TYPES = set(TYPE_TO_HEADING.keys())
+
+
 def _collect_all_text_blocks(blocks):
-    """Recursively collect all text strings from blocks for boilerplate detection."""
+    """Recursively collect non-heading text strings from blocks for boilerplate detection."""
     texts = []
     for block in blocks:
         if "textBlock" in block:
-            text = block["textBlock"].get("text", "").strip()
-            if text:
+            tb = block["textBlock"]
+            text = tb.get("text", "").strip()
+            block_type = tb.get("type", "paragraph")
+            # Only consider non-heading text as potential boilerplate
+            if text and block_type not in HEADING_TYPES:
                 texts.append(text)
-            if "blocks" in block["textBlock"]:
-                texts.extend(_collect_all_text_blocks(block["textBlock"]["blocks"]))
+            if "blocks" in tb:
+                texts.extend(_collect_all_text_blocks(tb["blocks"]))
         elif "listBlock" in block and "blocks" in block["listBlock"]:
             texts.extend(_collect_all_text_blocks(block["listBlock"]["blocks"]))
     return texts
