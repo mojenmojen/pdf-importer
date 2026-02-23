@@ -4,7 +4,9 @@
 import io
 import json
 import os
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -133,8 +135,37 @@ TYPE_TO_HEADING = {
 }
 
 
-def _blocks_to_markdown(blocks, depth=0):
-    """Recursively convert document layout blocks to Markdown."""
+def _collect_all_text_blocks(blocks):
+    """Recursively collect all text strings from blocks for boilerplate detection."""
+    texts = []
+    for block in blocks:
+        if "textBlock" in block:
+            text = block["textBlock"].get("text", "").strip()
+            if text:
+                texts.append(text)
+            if "blocks" in block["textBlock"]:
+                texts.extend(_collect_all_text_blocks(block["textBlock"]["blocks"]))
+        elif "listBlock" in block and "blocks" in block["listBlock"]:
+            texts.extend(_collect_all_text_blocks(block["listBlock"]["blocks"]))
+    return texts
+
+
+def _detect_boilerplate(blocks, threshold=3):
+    """Detect repeated text that appears across many pages (headers/footers/watermarks)."""
+    all_texts = _collect_all_text_blocks(blocks)
+    counts = Counter(all_texts)
+    # Text appearing threshold+ times and shorter than 200 chars is likely boilerplate
+    boilerplate = set()
+    for text, count in counts.items():
+        if count >= threshold and len(text) < 200:
+            boilerplate.add(text)
+    return boilerplate
+
+
+def _blocks_to_markdown(blocks, boilerplate=None, depth=0):
+    """Recursively convert document layout blocks to Markdown, skipping boilerplate."""
+    if boilerplate is None:
+        boilerplate = set()
     md_parts = []
 
     for block in blocks:
@@ -144,9 +175,12 @@ def _blocks_to_markdown(blocks, depth=0):
             block_type = tb.get("type", "paragraph")
 
             if not text:
-                # Just recurse into children
                 if "blocks" in tb:
-                    md_parts.append(_blocks_to_markdown(tb["blocks"], depth + 1))
+                    md_parts.append(_blocks_to_markdown(tb["blocks"], boilerplate, depth + 1))
+                continue
+
+            # Skip boilerplate
+            if text in boilerplate:
                 continue
 
             prefix = TYPE_TO_HEADING.get(block_type, "")
@@ -157,9 +191,8 @@ def _blocks_to_markdown(blocks, depth=0):
             else:
                 md_parts.append(f"{text}\n")
 
-            # Recurse into child blocks
             if "blocks" in tb:
-                md_parts.append(_blocks_to_markdown(tb["blocks"], depth + 1))
+                md_parts.append(_blocks_to_markdown(tb["blocks"], boilerplate, depth + 1))
 
         elif "tableBlock" in block:
             tb = block["tableBlock"]
@@ -168,7 +201,7 @@ def _blocks_to_markdown(blocks, depth=0):
         elif "listBlock" in block:
             lb = block["listBlock"]
             if "blocks" in lb:
-                md_parts.append(_blocks_to_markdown(lb["blocks"], depth))
+                md_parts.append(_blocks_to_markdown(lb["blocks"], boilerplate, depth))
 
     return "\n".join(md_parts)
 
@@ -227,11 +260,46 @@ def _extract_text_from_blocks(blocks):
     return " ".join(parts)
 
 
+def _blocks_to_raw_text(blocks):
+    """Recursively extract all text from blocks as plain text, preserving everything."""
+    parts = []
+    for block in blocks:
+        if "textBlock" in block:
+            text = block["textBlock"].get("text", "").strip()
+            if text:
+                parts.append(text)
+            if "blocks" in block["textBlock"]:
+                parts.append(_blocks_to_raw_text(block["textBlock"]["blocks"]))
+        elif "tableBlock" in block:
+            parts.append(_extract_text_from_blocks([block]))
+        elif "listBlock" in block and "blocks" in block["listBlock"]:
+            parts.append(_blocks_to_raw_text(block["listBlock"]["blocks"]))
+    return "\n\n".join(p for p in parts if p)
+
+
 def build_markdown(doc_dict):
-    """Build Markdown output from the document layout dict."""
+    """Build clean Markdown output with boilerplate stripped."""
     layout = doc_dict.get("documentLayout", {})
     blocks = layout.get("blocks", [])
-    return _blocks_to_markdown(blocks)
+
+    boilerplate = _detect_boilerplate(blocks)
+    clean_md = _blocks_to_markdown(blocks, boilerplate=boilerplate)
+    clean_md = re.sub(r"\n{3,}", "\n\n", clean_md)
+
+    parts = [clean_md.strip()]
+    if boilerplate:
+        parts.append("\n\n---\n\n*The following repeated text was automatically removed:*\n")
+        for bp in sorted(boilerplate):
+            parts.append(f"- {bp}")
+
+    return "\n".join(parts)
+
+
+def build_raw_text(doc_dict):
+    """Build complete unprocessed text from the document layout."""
+    layout = doc_dict.get("documentLayout", {})
+    blocks = layout.get("blocks", [])
+    return _blocks_to_raw_text(blocks)
 
 
 # --- Main ---
@@ -280,13 +348,17 @@ def main():
             json.dump(doc_dict, f, indent=2)
 
         md_path = OUTPUT_DIR / f"{stem}.md"
-        md_content = build_markdown(doc_dict)
         with open(md_path, "w") as f:
-            f.write(md_content)
+            f.write(build_markdown(doc_dict))
+
+        raw_path = OUTPUT_DIR / f"{stem}.raw.txt"
+        with open(raw_path, "w") as f:
+            f.write(build_raw_text(doc_dict))
 
         processed.append(stem)
         print(f"  -> {json_path}")
         print(f"  -> {md_path}")
+        print(f"  -> {raw_path}")
 
     print(f"\nDone. Processed {len(processed)} file(s).")
 
