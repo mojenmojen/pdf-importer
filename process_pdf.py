@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Process PDFs using Google Cloud Document AI, outputting Markdown and JSON."""
+
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google.api_core.client_options import ClientOptions
+from google.cloud import documentai_v1
+from google.protobuf.json_format import MessageToDict
+from pypdf import PdfReader, PdfWriter
+
+SCRIPT_DIR = Path(__file__).parent
+IMPORT_DIR = SCRIPT_DIR / "import"
+OUTPUT_DIR = SCRIPT_DIR / "output"
+MAX_PAGES_PER_REQUEST = 15
+
+
+def load_config():
+    load_dotenv(SCRIPT_DIR / ".env")
+    project_id = os.getenv("GCP_PROJECT_ID")
+    location = os.getenv("GCP_LOCATION", "us")
+    processor_id = os.getenv("GCP_PROCESSOR_ID")
+    if not project_id or not processor_id:
+        print("Error: GCP_PROJECT_ID and GCP_PROCESSOR_ID must be set in .env")
+        sys.exit(1)
+    return project_id, location, processor_id
+
+
+def send_to_documentai(content, client, processor_name):
+    """Send PDF bytes to Document AI and return the raw response as a dict."""
+    raw_document = documentai_v1.RawDocument(
+        content=content, mime_type="application/pdf"
+    )
+    request = documentai_v1.ProcessRequest(
+        name=processor_name, raw_document=raw_document
+    )
+    result = client.process_document(request=request)
+    return MessageToDict(type(result.document).pb(result.document))
+
+
+def split_pdf(file_path, chunk_size):
+    """Split a PDF into chunks, returning list of (start_page, pdf_bytes)."""
+    reader = PdfReader(file_path)
+    total_pages = len(reader.pages)
+    chunks = []
+    for start in range(0, total_pages, chunk_size):
+        end = min(start + chunk_size, total_pages)
+        writer = PdfWriter()
+        for i in range(start, end):
+            writer.add_page(reader.pages[i])
+        buf = io.BytesIO()
+        writer.write(buf)
+        chunks.append((start, buf.getvalue()))
+    return chunks, total_pages
+
+
+def process_file(file_path, client, processor_name):
+    """Process a PDF, returning list of (response_dict, page_offset) tuples."""
+    reader = PdfReader(file_path)
+    total_pages = len(reader.pages)
+
+    if total_pages <= MAX_PAGES_PER_REQUEST:
+        with open(file_path, "rb") as f:
+            content = f.read()
+        doc = send_to_documentai(content, client, processor_name)
+        return [(doc, 0)]
+
+    print(f"  Large PDF ({total_pages} pages), processing in chunks of {MAX_PAGES_PER_REQUEST}...")
+    chunks, _ = split_pdf(file_path, MAX_PAGES_PER_REQUEST)
+    results = []
+    for i, (start_page, pdf_bytes) in enumerate(chunks):
+        end_page = min(start_page + MAX_PAGES_PER_REQUEST, total_pages)
+        print(f"  Chunk {i + 1}/{len(chunks)}: pages {start_page + 1}-{end_page}...")
+        doc = send_to_documentai(pdf_bytes, client, processor_name)
+        results.append((doc, start_page))
+    return results
+
+
+# --- Merge chunks ---
+
+def _shift_page_spans(blocks, offset):
+    """Recursively shift pageStart/pageEnd in all blocks by offset."""
+    for block in blocks:
+        if "pageSpan" in block:
+            block["pageSpan"]["pageStart"] = block["pageSpan"].get("pageStart", 1) + offset
+            block["pageSpan"]["pageEnd"] = block["pageSpan"].get("pageEnd", 1) + offset
+        # Recurse into nested blocks
+        if "textBlock" in block and "blocks" in block["textBlock"]:
+            _shift_page_spans(block["textBlock"]["blocks"], offset)
+        if "tableBlock" in block and "blocks" in block["tableBlock"]:
+            _shift_page_spans(block["tableBlock"]["blocks"], offset)
+        if "listBlock" in block and "blocks" in block["listBlock"]:
+            _shift_page_spans(block["listBlock"]["blocks"], offset)
+
+
+def merge_chunks(chunks):
+    """Merge multiple Document AI response dicts into one."""
+    if len(chunks) == 1:
+        return chunks[0][0]
+
+    merged = {"documentLayout": {"blocks": []}}
+
+    for doc, page_offset in chunks:
+        layout = doc.get("documentLayout", {})
+        blocks = layout.get("blocks", [])
+        if page_offset > 0:
+            _shift_page_spans(blocks, page_offset)
+        merged["documentLayout"]["blocks"].extend(blocks)
+
+    return merged
+
+
+# --- JSON output ---
+
+def build_json(doc_dict):
+    """Build the JSON output from the document layout dict."""
+    return doc_dict
+
+
+# --- Markdown output ---
+
+TYPE_TO_HEADING = {
+    "heading-1": "# ",
+    "heading-2": "## ",
+    "heading-3": "### ",
+    "heading-4": "#### ",
+    "heading-5": "##### ",
+    "heading-6": "###### ",
+}
+
+
+def _blocks_to_markdown(blocks, depth=0):
+    """Recursively convert document layout blocks to Markdown."""
+    md_parts = []
+
+    for block in blocks:
+        if "textBlock" in block:
+            tb = block["textBlock"]
+            text = tb.get("text", "").strip()
+            block_type = tb.get("type", "paragraph")
+
+            if not text:
+                # Just recurse into children
+                if "blocks" in tb:
+                    md_parts.append(_blocks_to_markdown(tb["blocks"], depth + 1))
+                continue
+
+            prefix = TYPE_TO_HEADING.get(block_type, "")
+            if prefix:
+                md_parts.append(f"{prefix}{text}\n")
+            elif block_type == "list-item":
+                md_parts.append(f"- {text}")
+            else:
+                md_parts.append(f"{text}\n")
+
+            # Recurse into child blocks
+            if "blocks" in tb:
+                md_parts.append(_blocks_to_markdown(tb["blocks"], depth + 1))
+
+        elif "tableBlock" in block:
+            tb = block["tableBlock"]
+            md_parts.append(_table_block_to_markdown(tb))
+
+        elif "listBlock" in block:
+            lb = block["listBlock"]
+            if "blocks" in lb:
+                md_parts.append(_blocks_to_markdown(lb["blocks"], depth))
+
+    return "\n".join(md_parts)
+
+
+def _table_block_to_markdown(table_block):
+    """Convert a tableBlock to Markdown table syntax."""
+    # Table blocks contain headerRows and bodyRows
+    header_rows = table_block.get("headerRows", [])
+    body_rows = table_block.get("bodyRows", [])
+
+    def extract_row(row):
+        cells = []
+        for cell in row.get("cells", []):
+            # Cell blocks contain nested blocks with text
+            cell_blocks = cell.get("blocks", [])
+            cell_text = _extract_text_from_blocks(cell_blocks).strip().replace("|", "\\|")
+            cells.append(cell_text)
+        return cells
+
+    lines = []
+
+    if header_rows:
+        for row in header_rows:
+            cells = extract_row(row)
+            lines.append("| " + " | ".join(cells) + " |")
+        if lines:
+            col_count = len(lines[0].split("|")) - 2  # minus the empty ends
+            lines.append("| " + " | ".join("---" for _ in extract_row(header_rows[0])) + " |")
+    elif body_rows:
+        # Use first body row as header
+        cells = extract_row(body_rows[0])
+        lines.append("| " + " | ".join(cells) + " |")
+        lines.append("| " + " | ".join("---" for _ in cells) + " |")
+        body_rows = body_rows[1:]
+
+    for row in body_rows:
+        cells = extract_row(row)
+        lines.append("| " + " | ".join(cells) + " |")
+
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _extract_text_from_blocks(blocks):
+    """Recursively extract plain text from nested blocks."""
+    parts = []
+    for block in blocks:
+        if "textBlock" in block:
+            text = block["textBlock"].get("text", "")
+            parts.append(text)
+            if "blocks" in block["textBlock"]:
+                parts.append(_extract_text_from_blocks(block["textBlock"]["blocks"]))
+        elif "listBlock" in block and "blocks" in block["listBlock"]:
+            parts.append(_extract_text_from_blocks(block["listBlock"]["blocks"]))
+        elif "tableBlock" in block:
+            parts.append("[table]")
+    return " ".join(parts)
+
+
+def build_markdown(doc_dict):
+    """Build Markdown output from the document layout dict."""
+    layout = doc_dict.get("documentLayout", {})
+    blocks = layout.get("blocks", [])
+    return _blocks_to_markdown(blocks)
+
+
+# --- Main ---
+
+def main():
+    project_id, location, processor_id = load_config()
+
+    if len(sys.argv) > 1:
+        pdf_files = []
+        for arg in sys.argv[1:]:
+            p = Path(arg)
+            if not p.is_absolute():
+                p = IMPORT_DIR / p
+            if not p.exists():
+                print(f"Error: File not found: {p}")
+                sys.exit(1)
+            pdf_files.append(p)
+    else:
+        pdf_files = sorted(IMPORT_DIR.glob("*.pdf"))
+
+    if not pdf_files:
+        print("No PDF files found in import/")
+        sys.exit(0)
+
+    opts = ClientOptions(api_endpoint=f"{location}-documentai.googleapis.com")
+    client = documentai_v1.DocumentProcessorServiceClient(client_options=opts)
+    processor_name = client.processor_path(project_id, location, processor_id)
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    processed = []
+    for pdf_path in pdf_files:
+        stem = pdf_path.stem
+        print(f"Processing: {pdf_path.name}...")
+
+        try:
+            chunks = process_file(pdf_path, client, processor_name)
+        except Exception as e:
+            print(f"  Error processing {pdf_path.name}: {e}")
+            continue
+
+        doc_dict = merge_chunks(chunks)
+
+        json_path = OUTPUT_DIR / f"{stem}.json"
+        with open(json_path, "w") as f:
+            json.dump(doc_dict, f, indent=2)
+
+        md_path = OUTPUT_DIR / f"{stem}.md"
+        md_content = build_markdown(doc_dict)
+        with open(md_path, "w") as f:
+            f.write(md_content)
+
+        processed.append(stem)
+        print(f"  -> {json_path}")
+        print(f"  -> {md_path}")
+
+    print(f"\nDone. Processed {len(processed)} file(s).")
+
+
+if __name__ == "__main__":
+    main()

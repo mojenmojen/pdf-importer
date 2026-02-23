@@ -1,0 +1,7 @@
+.DS_Store
+.env
+import/*.pdf
+output/
+__pycache__/
+*.pyc
+.venv/
