@@ -43,8 +43,9 @@ cd /Users/mojen/dev/pdf-importer && .venv/bin/python process_pdf.py $ARGUMENTS
 
 After processing completes:
 
-1. List the files generated in `output/`
-2. For each processed PDF, tell the user the paths to the `.md` and `.json` outputs
-3. Offer to read or summarize any of the output files
+1. List the output directory structure — each PDF gets its own subfolder in `output/`
+2. For multi-chapter documents (books), note that the output was split into per-chapter files and point the user to `00 - Index.md` for the table of contents
+3. For short documents, note the `.md`, `.raw.txt`, and `.json` files
+4. Offer to read or summarize any of the output files
 
 If any errors occurred during processing, report them clearly.

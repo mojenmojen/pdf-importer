@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -302,6 +303,111 @@ def build_raw_text(doc_dict):
     return _blocks_to_raw_text(blocks)
 
 
+# --- Chapter splitting ---
+
+def _is_heading1(block):
+    """Check if a top-level block is a heading-1."""
+    if "textBlock" in block:
+        return block["textBlock"].get("type") == "heading-1"
+    return False
+
+
+def split_into_chapters(blocks):
+    """Split top-level blocks into chapters based on heading-1 boundaries.
+
+    Returns list of (title, [blocks]) tuples.
+    Content before the first heading-1 becomes ("Front Matter", [...]).
+    """
+    chapters = []
+    current_title = "Front Matter"
+    current_blocks = []
+
+    for block in blocks:
+        if _is_heading1(block):
+            # Save previous chapter if it has content
+            if current_blocks:
+                chapters.append((current_title, current_blocks))
+            current_title = block["textBlock"].get("text", "Untitled").strip()
+            current_blocks = [block]
+        else:
+            current_blocks.append(block)
+
+    # Save the last chapter
+    if current_blocks:
+        chapters.append((current_title, current_blocks))
+
+    return chapters
+
+
+def sanitize_filename(title, max_length=80):
+    """Sanitize a string for use as a filename."""
+    # Strip characters invalid in filenames
+    cleaned = re.sub(r'[/\\:*?"<>|]', '', title)
+    # Collapse whitespace
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    # Truncate
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip()
+    return cleaned or "Untitled"
+
+
+def write_chapter_output(doc_dir, chapters, boilerplate, doc_dict):
+    """Write per-chapter Markdown, raw text, and a combined index + JSON."""
+    # Write full JSON
+    json_path = doc_dir / "full.json"
+    with open(json_path, "w") as f:
+        json.dump(doc_dict, f, indent=2)
+    print(f"  -> {json_path}")
+
+    # Build index and write chapter files
+    index_lines = []
+    # Use the first heading-1 chapter title as the book title, if available
+    book_title = None
+    for title, _ in chapters:
+        if title != "Front Matter":
+            book_title = title
+            break
+    index_lines.append(f"# {book_title or 'Document'}\n")
+    index_lines.append("## Table of Contents\n")
+
+    chapter_num = 0
+    for title, blocks in chapters:
+        if title == "Front Matter":
+            prefix = "00"
+            display_name = "Front Matter"
+        else:
+            chapter_num += 1
+            prefix = f"{chapter_num:02d}"
+            display_name = title
+
+        safe_name = sanitize_filename(display_name)
+        filename = f"{prefix} - {safe_name}"
+
+        # Write chapter markdown
+        md_content = _blocks_to_markdown(blocks, boilerplate=boilerplate)
+        md_content = re.sub(r"\n{3,}", "\n\n", md_content).strip()
+        md_path = doc_dir / f"{filename}.md"
+        with open(md_path, "w") as f:
+            f.write(md_content)
+
+        # Write chapter raw text
+        raw_content = _blocks_to_raw_text(blocks)
+        raw_path = doc_dir / f"{filename}.raw.txt"
+        with open(raw_path, "w") as f:
+            f.write(raw_content)
+
+        # Add to index
+        index_lines.append(f"{chapter_num if chapter_num else 0}. [{display_name}]({filename}.md)")
+
+        print(f"  -> {md_path}")
+
+    # Write index
+    index_path = doc_dir / "00 - Index.md"
+    with open(index_path, "w") as f:
+        f.write("\n".join(index_lines))
+    print(f"  -> {index_path}")
+
+
 # --- Main ---
 
 def main():
@@ -342,23 +448,42 @@ def main():
             continue
 
         doc_dict = merge_chunks(chunks)
+        blocks = doc_dict.get("documentLayout", {}).get("blocks", [])
+        boilerplate = _detect_boilerplate(blocks)
 
-        json_path = OUTPUT_DIR / f"{stem}.json"
-        with open(json_path, "w") as f:
-            json.dump(doc_dict, f, indent=2)
+        # Create document subfolder (clean reprocess if exists)
+        doc_dir = OUTPUT_DIR / stem
+        if doc_dir.exists():
+            shutil.rmtree(doc_dir)
+        doc_dir.mkdir(parents=True)
 
-        md_path = OUTPUT_DIR / f"{stem}.md"
-        with open(md_path, "w") as f:
-            f.write(build_markdown(doc_dict))
+        # Check if this is a multi-chapter document
+        heading1_count = sum(1 for b in blocks if _is_heading1(b))
 
-        raw_path = OUTPUT_DIR / f"{stem}.raw.txt"
-        with open(raw_path, "w") as f:
-            f.write(build_raw_text(doc_dict))
+        if heading1_count >= 3:
+            # Multi-chapter: split into per-chapter files
+            chapters = split_into_chapters(blocks)
+            print(f"  Multi-chapter document: {len(chapters)} sections detected")
+            write_chapter_output(doc_dir, chapters, boilerplate, doc_dict)
+        else:
+            # Short document: single-file output in subfolder
+            json_path = doc_dir / f"{stem}.json"
+            with open(json_path, "w") as f:
+                json.dump(doc_dict, f, indent=2)
+
+            md_path = doc_dir / f"{stem}.md"
+            with open(md_path, "w") as f:
+                f.write(build_markdown(doc_dict))
+
+            raw_path = doc_dir / f"{stem}.raw.txt"
+            with open(raw_path, "w") as f:
+                f.write(build_raw_text(doc_dict))
+
+            print(f"  -> {json_path}")
+            print(f"  -> {md_path}")
+            print(f"  -> {raw_path}")
 
         processed.append(stem)
-        print(f"  -> {json_path}")
-        print(f"  -> {md_path}")
-        print(f"  -> {raw_path}")
 
     print(f"\nDone. Processed {len(processed)} file(s).")
 
